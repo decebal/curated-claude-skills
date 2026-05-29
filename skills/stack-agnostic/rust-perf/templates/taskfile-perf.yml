@@ -1,0 +1,73 @@
+# taskfile-perf.yml — Taskfile include for the rust-perf pipeline.
+# Usage: include from your top-level Taskfile.yml:
+#
+#   includes:
+#     perf: ./taskfile-perf.yml
+#
+#   # Then: task perf:pgo PACKAGE=allsource-core BENCH=iai WORKLOAD="./target/release/core --ingest-bench"
+#
+# Or copy the tasks into an existing file. Override vars at invocation time via
+# env vars or `-v VAR=value`.
+#
+# Requires: cargo-pgo, samply (Phase 2a), valgrind (Linux, for iai-callgrind).
+# Install cargo-pgo: `cargo install cargo-pgo && rustup component add llvm-tools-preview`
+
+version: '3'
+
+vars:
+  PACKAGE: '{{default "" .PACKAGE}}'
+  BENCH: '{{default "iai" .BENCH}}'
+  WORKLOAD: '{{default "./target/release/{{.PACKAGE}}" .WORKLOAD}}'
+  THRESHOLD: '{{default "3" .THRESHOLD}}'
+
+tasks:
+  baseline:
+    desc: Record a deterministic instruction-count baseline via iai-callgrind.
+    cmds:
+      - cargo bench --package {{.PACKAGE}} --bench {{.BENCH}} -- --save-baseline main
+
+  alloc-check:
+    desc: Confirm a `#[global_allocator]` is wired up.
+    cmds:
+      - |
+        grep -rn '#\[global_allocator\]' src/ crates/ apps/ 2>/dev/null \
+          || echo "no #[global_allocator] detected — see templates/allocator-mimalloc.rs"
+
+  flamegraph:
+    desc: CPU flamegraph via samply (opens in Firefox Profiler).
+    cmds:
+      - cargo build --release --package {{.PACKAGE}}
+      - samply record {{.WORKLOAD}}
+
+  heap:
+    desc: Heap profile via dhat-rs — writes dhat-heap.json (open in DHAT viewer).
+    cmds:
+      - cargo build --release --package {{.PACKAGE}} --features dhat-heap
+      - '{{.WORKLOAD}}'
+      - echo "open dhat-heap.json at https://nnethercote.github.io/dh_view/dh_view.html"
+
+  pgo:
+    desc: Instrument, collect a profile against the workload, optimize.
+    cmds:
+      - cargo pgo build --package {{.PACKAGE}}
+      - cargo pgo run --package {{.PACKAGE}} -- {{.WORKLOAD}}
+      - cargo pgo optimize build --package {{.PACKAGE}}
+
+  bolt:
+    desc: BOLT pass on top of the PGO-optimized binary. Requires LLVM 14+.
+    cmds:
+      - cargo pgo bolt build --with-pgo --package {{.PACKAGE}}
+      - cargo pgo bolt run --with-pgo --package {{.PACKAGE}} -- {{.WORKLOAD}}
+      - cargo pgo bolt optimize --with-pgo --package {{.PACKAGE}}
+
+  regression:
+    desc: Compare tree vs saved main baseline; fail on >THRESHOLD% regression.
+    cmds:
+      - cargo bench --package {{.PACKAGE}} --bench {{.BENCH}} -- --baseline main | tee /tmp/perf-regression.txt
+      - |
+        python3 -c "import re, sys; \
+        text = open('/tmp/perf-regression.txt').read(); \
+        worst = max((float(m.group(1)) for m in re.finditer(r'Instructions:.*?Change:\s*([+-]?\d+\.?\d*)%', text, re.DOTALL)), default=0.0); \
+        t = float('{{.THRESHOLD}}'); \
+        print(f'worst instruction regression: {worst:.2f}% (threshold {t}%)'); \
+        sys.exit(1 if worst > t else 0)"

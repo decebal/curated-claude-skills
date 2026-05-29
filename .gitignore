@@ -1,0 +1,54 @@
+# ─── OS cruft ───────────────────────────────────────────────
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+desktop.ini
+
+# ─── Editors / IDEs ─────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+*.sublime-workspace
+.history/
+
+# ─── Rust (xlsx-toolkit, rust-perf templates) ───────────────
+# Build output is regenerated; Cargo.lock IS committed (these are apps, not libs).
+target/
+**/target/
+*.rs.bk
+*.pdb
+
+# ─── Prebuilt skill binaries ────────────────────────────────
+# The bin/ shim scripts are tracked; compiled per-platform binaries are
+# built from source on first use, so the arch-specific subfolders are ignored.
+skills/stack-agnostic/xlsx-toolkit/bin/*/
+*.skill
+
+# ─── Agentic / local caches ─────────────────────────────────
+# fastembed model cache (allsource-prime), downloaded on demand (~25 MB).
+.fastembed_cache/
+.prime/cache/
+
+# ─── Secrets / env ──────────────────────────────────────────
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# ─── Node (defensive — none vendored today) ─────────────────
+node_modules/
+npm-debug.log*
+yarn-error.log*
+.pnpm-store/
+
+# ─── Logs / temp ────────────────────────────────────────────
+*.log
+tmp/
+.cache/

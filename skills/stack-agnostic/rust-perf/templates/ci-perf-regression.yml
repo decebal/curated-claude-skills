@@ -1,0 +1,160 @@
+# Reusable GitHub Actions workflow for iai-callgrind regression gating.
+#
+# Usage in a caller workflow (e.g., .github/workflows/perf.yml):
+#
+#   name: perf
+#   on:
+#     pull_request:
+#     push:
+#       branches: [main]
+#
+#   jobs:
+#     regression:
+#       uses: ./.github/workflows/perf-regression.yml
+#       with:
+#         package: allsource-core
+#         bench: iai
+#         regression-pct: 3
+#
+# Requires:
+#   - `contents: read` and `pull-requests: write` permissions in the caller
+#   - An iai-callgrind benchmark declared with harness=false in the package
+#   - A `main` baseline saved on pushes to main (this workflow saves it automatically)
+
+name: perf-regression
+
+on:
+  workflow_call:
+    inputs:
+      package:
+        description: "Cargo package name to benchmark"
+        required: true
+        type: string
+      bench:
+        description: "Name of the [[bench]] target (matches benches/<name>.rs)"
+        required: true
+        type: string
+      regression-pct:
+        description: "Fail if instruction count regresses by more than this percent"
+        required: false
+        type: number
+        default: 3
+      rust-toolchain:
+        description: "Rust toolchain to use"
+        required: false
+        type: string
+        default: stable
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  bench:
+    name: iai-callgrind ${{ inputs.package }}/${{ inputs.bench }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install valgrind
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y valgrind
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ inputs.rust-toolchain }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: perf-${{ inputs.package }}
+
+      - name: Fetch main baseline (on PR)
+        if: github.event_name == 'pull_request'
+        run: |
+          git fetch origin main --depth=1
+          git worktree add /tmp/main-baseline origin/main || true
+          if [ -f "/tmp/main-baseline/target/iai/${{ inputs.package }}/${{ inputs.bench }}/baseline.json" ]; then
+            mkdir -p "target/iai/${{ inputs.package }}/${{ inputs.bench }}"
+            cp "/tmp/main-baseline/target/iai/${{ inputs.package }}/${{ inputs.bench }}/baseline.json" \
+               "target/iai/${{ inputs.package }}/${{ inputs.bench }}/baseline.json"
+          fi
+
+      - name: Run benchmark and save baseline
+        id: bench
+        run: |
+          set -o pipefail
+          cargo bench \
+            --package "${{ inputs.package }}" \
+            --bench "${{ inputs.bench }}" \
+            -- --save-baseline main \
+            | tee bench-output.txt
+          {
+            echo "output<<EOF"
+            cat bench-output.txt
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check regression threshold
+        if: github.event_name == 'pull_request'
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, pathlib, re
+          threshold = float(os.environ["THRESHOLD"])
+          output = pathlib.Path("bench-output.txt").read_text()
+          # iai-callgrind prints a Change: +X.Y% row per metric when a baseline exists.
+          pattern = re.compile(r"Instructions:.*?Change:\s*([+-]?\d+\.?\d*)%", re.DOTALL)
+          worst = 0.0
+          for m in pattern.finditer(output):
+              pct = float(m.group(1))
+              if pct > worst:
+                  worst = pct
+          print(f"worst instruction-count regression: {worst:.2f}% (threshold {threshold}%)")
+          if worst > threshold:
+              print(f"::error::Perf regression {worst:.2f}% exceeds {threshold}% threshold")
+              sys.exit(1)
+          PY
+        env:
+          THRESHOLD: ${{ inputs.regression-pct }}
+
+      - name: Comment on PR with bench summary
+        if: github.event_name == 'pull_request' && !cancelled()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const body = fs.readFileSync('bench-output.txt', 'utf8');
+            const truncated = body.length > 60000 ? body.slice(0, 60000) + '\n... (truncated)' : body;
+            const marker = '<!-- perf-regression:${{ inputs.package }}:${{ inputs.bench }} -->';
+            const commentBody = `${marker}\n### iai-callgrind — \`${{ inputs.package }}/${{ inputs.bench }}\`\n\n\`\`\`\n${truncated}\n\`\`\``;
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body: commentBody,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body: commentBody,
+              });
+            }
+
+      - name: Upload baseline artifact (on main)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: iai-baseline-${{ inputs.package }}-${{ inputs.bench }}
+          path: target/iai/${{ inputs.package }}/${{ inputs.bench }}/
+          retention-days: 90
